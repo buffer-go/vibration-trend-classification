@@ -19,7 +19,10 @@ Method (log10 amplitudes throughout):
     side (cycles revert, steps persist). A rise is localised by the
     earliest forward window whose low quantile clears the history high
     quantile, refined by fitting parametric rise shapes (linear, accel,
-    two-stage) to backward-pooled levels.
+    two-stage) to backward-pooled levels, then walked back over raw
+    readings while the first 10 days after the candidate onset stay
+    above the deep pre-rise baseline (guards against walking past the
+    true onset; falls back forward to the first confirming onset).
   * rule C: a clear upward departure only at the very end, 2-6 elevated
     active readings, last-active minus the midpoint between the last
     pre-departure and first elevated tail reading under 7 days, with a
@@ -349,8 +352,53 @@ def classify(t, v):
                 # rise leaves a poor fit at the _dep onset itself)
                 if _err < 0.85 * _fit_dep[0] and on - _on <= 25.0 and _on >= ta[0]:
                     on = _on
+            # slow-start walk-back: the _dep trigger fires late on
+            # slow-starting rises (the first days barely clear the
+            # history quantiles). Walk the onset back over raw readings
+            # while the first 10 days after the candidate onset stay
+            # clearly above the deep pre-rise baseline. Guard against
+            # walking back past the true onset: the window right after
+            # the true onset holds no pre-onset readings, so its 2nd
+            # lowest (glitch-filtered) reading must still clear the
+            # baseline; a window straddling the onset contains base
+            # readings and stops the walk. If the walked-back onset
+            # fails confirm(), step forward to the first onset that
+            # confirms, else fall back to the _dep onset.
+            _on_dep = on
+            _bw = [ys[k] for k in range(m) if on - 45.0 <= ta[k] < on - 15.0]
+            # only walk back on a near-flat baseline: with cyclic levels
+            # a cycle up-block looks exactly like a slow rise start, so
+            # the walk-back would overshoot (dev-1: IQR ~0.10).
+            _flat = len(_bw) >= 6 and (qnt(_bw, 0.75) - qnt(_bw, 0.25)) < 0.08
+            if _flat:
+                _base0 = med(_bw)
+                _si = bisect.bisect_left(ta, on)
+                while _si > 0:
+                    _T = ta[_si - 1]
+                    if on - _T > 25.0:
+                        break
+                    _hi = bisect.bisect_right(ta, _T + 10.0)
+                    _fwd = ys[_si - 1:_hi]
+                    if len(_fwd) < 4:
+                        break
+                    _lo2 = sorted(x for x in _fwd if x > _base0 - 0.3)
+                    if len(_lo2) < 4:
+                        break
+                    if med(_fwd) > _base0 + 0.04 and _lo2[1] > _base0 + 0.01:
+                        on = _T
+                        _si -= 1
+                    else:
+                        break
             if confirm(on):
                 return "sustained_rise", on
+            if on != _on_dep:
+                _j = bisect.bisect_right(ta, on)
+                while _j < m and ta[_j] <= _on_dep:
+                    if confirm(ta[_j]):
+                        return "sustained_rise", ta[_j]
+                    _j += 1
+                if confirm(_on_dep):
+                    return "sustained_rise", _on_dep
         else:
             on = refine_step(bt[k2] - W / 2)
             # verify on binned levels: bins 5-25 days either side must
